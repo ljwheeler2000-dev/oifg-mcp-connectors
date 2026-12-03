@@ -177,10 +177,37 @@ def _fmt_email(item: Message) -> dict:
         "subject": item.subject,
         "from": str(item.sender.email_address) if item.sender else "",
         "to": [r.email_address for r in (item.to_recipients or [])],
+        "cc": [r.email_address for r in (getattr(item, "cc_recipients", None) or [])],
+        # BCC is only known to the sender, so it is filled in for Sent Items and Drafts only.
+        "bcc": [r.email_address for r in (getattr(item, "bcc_recipients", None) or [])],
         "received": str(item.datetime_received),
         "is_read": item.is_read,
         "body": (item.text_body or "")[:1000],
     }
+
+
+def _prefixed_subject(prefix: str, subject: Optional[str]) -> str:
+    """Add 'Re:'/'Fwd:' unless the subject already starts with it."""
+    subject = subject or ""
+    if subject.lower().startswith(prefix.lower()):
+        return subject
+    return f"{prefix} {subject}"
+
+
+def _build_reply(item: Message, body: str, reply_all: bool, cc: Optional[List[str]] = None):
+    """Build a reply (or reply-all) with an HTML body and optional extra CC recipients."""
+    subject = _prefixed_subject("Re:", item.subject)
+    html = HTMLBody(body)
+    reply = item.create_reply_all(subject, html) if reply_all else item.create_reply(subject, html)
+    if cc:
+        existing = list(reply.cc_recipients or [])
+        known = {str(m.email_address).lower() for m in existing}
+        for addr in cc:
+            if addr.lower() not in known:
+                existing.append(Mailbox(email_address=addr))
+                known.add(addr.lower())
+        reply.cc_recipients = existing
+    return reply
 
 
 def _fmt_contact(item) -> dict:
@@ -316,7 +343,8 @@ class ReplyToEmailInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
     email_id: str          = Field(..., description="Exchange item ID of the email to reply to")
     body:     str          = Field(..., description="Reply body text (plain text or HTML)")
-    reply_all: Optional[bool] = Field(default=False, description="If True, reply-all; otherwise reply to sender only")
+    reply_all: Optional[bool] = Field(default=False, description="If True, reply-all (sender plus every original To/CC recipient); otherwise reply to sender only")
+    cc:       Optional[List[str]] = Field(default_factory=list, description="Extra CC recipients to add to the reply")
     folder: Optional[str] = Field(default="inbox", description="Folder the original email lives in — 'inbox', 'sent', 'drafts', or any custom folder")
 
 
@@ -324,7 +352,8 @@ class ForwardEmailInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
     email_id: str       = Field(..., description="Exchange item ID of the email to forward")
     to:       List[str] = Field(..., description="List of recipient email addresses")
-    body:     Optional[str] = Field(None, description="Optional note to prepend to the forwarded message")
+    body:     Optional[str] = Field(None, description="Optional note (plain text or HTML) to prepend to the forwarded message")
+    cc:       Optional[List[str]] = Field(default_factory=list, description="CC recipients")
     folder: Optional[str] = Field(default="inbox", description="Folder the original email lives in — 'inbox', 'sent', 'drafts', or any custom folder")
 
 
@@ -393,7 +422,8 @@ class CreateDraftReplyInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
     email_id: str = Field(..., description="Exchange item ID of the email to reply to")
     body: str = Field(..., description="Reply body (plain text or HTML)")
-    reply_all: Optional[bool] = Field(default=False, description="If True, addresses all original recipients; otherwise sender only")
+    reply_all: Optional[bool] = Field(default=False, description="If True, addresses the sender plus every original To/CC recipient; otherwise sender only")
+    cc:       Optional[List[str]] = Field(default_factory=list, description="Extra CC recipients to add to the draft")
     folder: Optional[str] = Field(default="inbox", description="Folder the original email lives in — 'inbox', 'sent', 'drafts', or any custom folder")
 
 
@@ -639,7 +669,7 @@ async def exchange_search_emails(params: SearchEmailsInput) -> str:
         params.folder: 'inbox', 'sent', or 'drafts'
 
     Returns:
-        JSON array of matching emails with id, subject, from, to, received, is_read, body snippet.
+        JSON array of matching emails with id, subject, from, to, cc, bcc, received, is_read, body snippet.
     """
     try:
         account = _get_account()
@@ -648,7 +678,7 @@ async def exchange_search_emails(params: SearchEmailsInput) -> str:
         def _fetch():
             return list(
                 folder.filter(subject__icontains=params.query)
-                .only("id", "subject", "sender", "to_recipients",
+                .only("id", "subject", "sender", "to_recipients", "cc_recipients", "bcc_recipients",
                       "datetime_received", "is_read", "text_body")
                 .order_by("-datetime_received")[: params.limit]
             )
@@ -738,7 +768,7 @@ async def exchange_list_emails(params: ListEmailsInput) -> str:
         params.unread_only: If True, return only unread emails
 
     Returns:
-        JSON array of emails with id, subject, from, to, received, is_read, body snippet.
+        JSON array of emails with id, subject, from, to, cc, bcc, received, is_read, body snippet.
     """
     try:
         account = _get_account()
@@ -749,7 +779,7 @@ async def exchange_list_emails(params: ListEmailsInput) -> str:
             if params.unread_only:
                 qs = qs.filter(is_read=False)
             return list(
-                qs.only("id", "subject", "sender", "to_recipients",
+                qs.only("id", "subject", "sender", "to_recipients", "cc_recipients", "bcc_recipients",
                         "datetime_received", "is_read", "text_body")
                 .order_by("-datetime_received")[: params.limit]
             )
@@ -786,7 +816,7 @@ async def exchange_search_emails_by_sender(params: SearchEmailsBySenderInput) ->
             results = []
             for item in (
                 folder.all()
-                .only("id", "subject", "sender", "to_recipients",
+                .only("id", "subject", "sender", "to_recipients", "cc_recipients", "bcc_recipients",
                       "datetime_received", "is_read", "text_body")
                 .order_by("-datetime_received")[:batch_size]
             ):
@@ -816,7 +846,9 @@ async def exchange_reply_to_email(params: ReplyToEmailInput) -> str:
     Args:
         params.email_id:  Exchange item ID of the email to reply to
         params.body:      Reply body (plain text or HTML)
+        params.body:      is sent as HTML
         params.reply_all: If True, reply-all; otherwise reply to sender only
+        params.cc:        Optional extra CC recipients
         params.folder:    Folder the original email lives in
 
     Returns:
@@ -828,10 +860,7 @@ async def exchange_reply_to_email(params: ReplyToEmailInput) -> str:
 
         def _reply():
             item = folder.get(id=params.email_id)
-            if params.reply_all:
-                item.reply_all(subject="Re: " + (item.subject or ""), body=params.body)
-            else:
-                item.reply(subject="Re: " + (item.subject or ""), body=params.body)
+            _build_reply(item, params.body, bool(params.reply_all), params.cc).send()
 
         await _run_sync(_reply)
         return json.dumps({"status": "replied", "email_id": params.email_id, "reply_all": params.reply_all})
@@ -849,7 +878,8 @@ async def exchange_forward_email(params: ForwardEmailInput) -> str:
     Args:
         params.email_id: Exchange item ID of the email to forward
         params.to:       List of recipient email addresses
-        params.body:     Optional note to prepend to the forwarded message
+        params.body:     Optional note (sent as HTML) to prepend to the forwarded message
+        params.cc:       Optional CC list
         params.folder:   Folder the original email lives in
 
     Returns:
@@ -862,9 +892,10 @@ async def exchange_forward_email(params: ForwardEmailInput) -> str:
         def _forward():
             item = folder.get(id=params.email_id)
             item.forward(
-                subject="Fwd: " + (item.subject or ""),
-                body=params.body or "",
+                subject=_prefixed_subject("Fwd:", item.subject),
+                body=HTMLBody(params.body or ""),
                 to_recipients=[Mailbox(email_address=e) for e in params.to],
+                cc_recipients=[Mailbox(email_address=e) for e in (params.cc or [])] or None,
             )
 
         await _run_sync(_forward)
@@ -1206,7 +1237,9 @@ async def exchange_create_draft_reply(params: CreateDraftReplyInput) -> str:
     Args:
         params.email_id:  Exchange item ID of the email to reply to
         params.body:      Reply body (plain text or HTML)
+        params.body:      is saved as HTML
         params.reply_all: If True, addresses all original recipients; otherwise sender only
+        params.cc:        Optional extra CC recipients
         params.folder:    Folder the original email lives in
 
     Returns:
@@ -1218,8 +1251,8 @@ async def exchange_create_draft_reply(params: CreateDraftReplyInput) -> str:
 
         def _draft_reply():
             item = folder.get(id=params.email_id)
-            # create_reply returns a ReplyToItem; must pass folder explicitly in exchangelib 5.x
-            reply = item.create_reply(subject="Re: " + (item.subject or ""), body=params.body)
+            # create_reply/create_reply_all return a reply item; must pass folder explicitly in exchangelib 5.x
+            reply = _build_reply(item, params.body, bool(params.reply_all), params.cc)
             reply.save(folder=account.drafts)
             return reply
 
