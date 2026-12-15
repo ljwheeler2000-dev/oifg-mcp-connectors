@@ -768,6 +768,25 @@ except Exception:
 _WLINK_SECTIONS = {1: "mail", 3: "calendar", 4: "contacts", 5: "tasks", 6: "notes", 7: "journal"}
 
 _BUSY_TYPES = {"Busy", "OOF", "Tentative"}
+# Characters in a MergedFreeBusy string, one per merged_free_busy_interval.
+_MERGED_STATUS = {"0": "Free", "1": "Tentative", "2": "Busy", "3": "OOF", "4": "NoData"}
+_MERGED_INTERVAL_MINUTES = 15
+
+
+def _merged_to_blocks(merged: str, start: datetime, interval_minutes: int) -> list:
+    """Turn a MergedFreeBusy string into [(start, end, status)] runs, skipping Free."""
+    blocks = []
+    step = timedelta(minutes=interval_minutes)
+    i = 0
+    while i < len(merged):
+        status = _MERGED_STATUS.get(merged[i], "NoData")
+        j = i
+        while j < len(merged) and merged[j] == merged[i]:
+            j += 1
+        if status != "Free":
+            blocks.append((start + step * i, start + step * j, status))
+        i = j
+    return blocks
 
 
 def _legacy_dn_from_ab_eid(eid) -> Optional[str]:
@@ -992,7 +1011,7 @@ async def exchange_get_free_busy(params: FreeBusyInput) -> str:
             return list(account.protocol.get_free_busy_info(
                 accounts=[(p, "Required", False) for p in people],
                 start=start_dt, end=end_dt,
-                merged_free_busy_interval=15,
+                merged_free_busy_interval=_MERGED_INTERVAL_MINUTES,
                 requested_view="Detailed",
             ))
 
@@ -1003,6 +1022,24 @@ async def exchange_get_free_busy(params: FreeBusyInput) -> str:
             entry = {"mailbox": person, "busy": [], "working_hours": None, "error": None}
             if isinstance(view, Exception):
                 entry["error"] = f"{type(view).__name__}: {view}"
+                result["people"].append(entry)
+                continue
+            view_type = getattr(view, "view_type", None)
+            if not view.calendar_events and view_type in ("MergedOnly", "FreeBusyMerged") and view.merged:
+                # Exchange sometimes answers a Detailed request with only the merged
+                # stream (distribution lists, cross-forest). Use it, not "all free".
+                entry["view"] = "merged_only"
+                for s, e, status in _merged_to_blocks(view.merged, _aware(start_dt, tz),
+                                                      _MERGED_INTERVAL_MINUTES):
+                    entry["busy"].append({"start": s.isoformat(), "end": e.isoformat(), "status": status})
+                    if status in _BUSY_TYPES and not (status == "Tentative" and not params.tentative_is_busy):
+                        all_busy.append((s, e))
+                    elif status == "NoData":
+                        entry["error"] = entry["error"] or "Partial: some of the window has no free/busy data"
+                result["people"].append(entry)
+                continue
+            if not view.calendar_events and view_type in ("None", "FreeBusy"):
+                entry["error"] = f"Exchange returned no usable free/busy view ({view_type})"
                 result["people"].append(entry)
                 continue
             for ev in (view.calendar_events or []):
