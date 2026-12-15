@@ -1,0 +1,10 @@
+Contact=<class 'exchangelib.items.contact.Contact'>
+PhoneNumber=<class 'exchangelib.indexed_properties.PhoneNumber'>
+PhoneNumber.FIELDS=[LabelField(name='label', value_cls=<class 'str'>, is_list=False, is_complex=False, default='PrimaryPhone'), SubField(name='phone_number', value_cls=<class 'str'>, is_list=False, is_complex=False, default=None)]
+EWSEmailAddress=<class 'exchangelib.properties.EmailAddress'>
+ContactEmailAddress=<class 'exchangelib.indexed_properties.EmailAddress'>
+ContactEmailAddress.FIELDS=[LabelField(name='label', value_cls=<class 'str'>, is_list=False, is_complex=False, default='EmailAddress1'), EmailSubField(name='email', value_cls=<class 'str'>, is_list=False, is_complex=False, default=None)]
+Attendee=<class 'exchangelib.properties.Attendee'>
+Folder=<class 'exchangelib.folders.base.Folder'>
+_EWSFlag=<class 'exchangelib.extended_properties.Flag'>
+_EWSFlag registered on Message=True

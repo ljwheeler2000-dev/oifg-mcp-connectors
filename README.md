@@ -17,7 +17,7 @@ MCP (Model Context Protocol) connectors for financial advisor tooling, built for
 Every connector here is a thin wrapper over its vendor's own API — if the vendor's API can't do something, the connector can't either. This section reflects what's actually been tested live (most recently 2026-09-01), not a feature aspiration. Each connector's own README has the full detail; this is the summary.
 
 ### exchange-mcp (email / calendar / contacts)
-**Can:** read/search/send/reply/forward/draft email; full calendar CRUD; full contact CRUD; add attendees to an *existing* event via `exchange_add_attendees`.
+**Can:** read/search/send/reply/forward/draft email; full calendar CRUD; read colleagues' shared calendars and multi-person free/busy with common open times; full contact CRUD; add attendees to an *existing* event via `exchange_add_attendees`.
 **Cannot:** add attendees in the same call that creates an event — `exchange_create_calendar_event` throws a type error if attendees are passed at creation. Create the event first, then call `exchange_add_attendees` immediately after.
 **Known limitation:** wraps EWS Basic Auth (username/password) against a Smarsh-hosted mailbox specifically — not OAuth, not a generic Exchange/Office 365 setup. A login from a new IP/datacenter can occasionally trip a mail provider's security posture; test live after deploy.
 

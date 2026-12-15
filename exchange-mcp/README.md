@@ -1,6 +1,6 @@
 # exchange-mcp
 
-MCP connector for a Smarsh-hosted Microsoft Exchange mailbox (EWS) — email, calendar, and contacts. 30 tools covering read/search/send/reply/forward/draft, calendar CRUD, contact CRUD, and folder management.
+MCP connector for a Smarsh-hosted Microsoft Exchange mailbox (EWS) — email, calendar, and contacts. 32 tools covering read/search/send/reply/forward/draft, calendar CRUD, shared calendars and free/busy, contact CRUD, and folder management.
 
 ## Requirements
 
@@ -10,6 +10,14 @@ MCP connector for a Smarsh-hosted Microsoft Exchange mailbox (EWS) — email, ca
 ## What this can't do
 
 `exchange_create_calendar_event` will throw a type error if you pass attendees at creation time — create the event first with no attendees, then call `exchange_add_attendees` (event_id, attendees[]) right after. That two-step flow is fully working; there's no need to have anyone forward an invite manually. Beyond that, this connector covers full calendar/contact CRUD and the full email lifecycle (read, search, send, reply, forward, draft, folder/category/flag management) — there's no other known gap in what it exposes versus what EWS supports.
+
+## Shared calendars and free/busy
+
+- `exchange_list_calendar_events` and `exchange_get_calendar_event` take an optional `mailbox`: a colleague's address whose calendar they shared with you. Omit it for your own calendar. Needs at least "can view titles and locations" permission.
+- `exchange_list_shared_calendars` lists the colleagues' calendars you can see and probes each one: `access: calendar` means the `mailbox` parameter works; `free_busy_only` means use free/busy instead. It reads Outlook's "Shared Calendars" list from the mailbox (best effort), plus any addresses in the optional `SHARED_CALENDAR_MAILBOXES` env var (comma-separated) or passed in `mailboxes`.
+- `exchange_get_free_busy` checks several people at once through Exchange's availability service (the Scheduling Assistant), which works for anyone in the organization even without a share. With `duration_minutes` it also returns `common_free` windows inside working hours (default 9:00 to 17:00, weekdays, in `EWS_TIMEZONE`).
+
+These tools only read. Booking still goes through `exchange_create_calendar_event` + `exchange_add_attendees` on your own calendar.
 
 ## Deploy
 
