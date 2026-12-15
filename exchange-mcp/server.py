@@ -9,8 +9,9 @@ and exposes calendar and email tools for use with Claude/Cowork.
 import json
 import os
 import asyncio
-from datetime import datetime
+from datetime import datetime, timedelta, time as dtime
 from typing import Optional, List
+import threading
 from functools import partial
 from zoneinfo import ZoneInfo
 
@@ -110,6 +111,12 @@ EWS_EMAIL    = os.getenv("EWS_EMAIL", "")
 EWS_USERNAME = os.getenv("EWS_USERNAME", "")   # domain\username or email
 EWS_PASSWORD = os.getenv("EWS_PASSWORD", "")
 EWS_TIMEZONE = os.getenv("EWS_TIMEZONE", "America/Indiana/Indianapolis")
+# Optional comma-separated list of colleagues' mailboxes whose calendars have
+# been shared with this account. exchange_list_shared_calendars probes these in
+# addition to whatever it can discover from Outlook's shared-calendar list.
+SHARED_CALENDAR_MAILBOXES = [
+    m.strip() for m in os.getenv("SHARED_CALENDAR_MAILBOXES", "").split(",") if m.strip()
+]
 
 # ---------------------------------------------------------------------------
 # Module-level Exchange account (initialized once at startup)
@@ -141,6 +148,39 @@ mcp = FastMCP(
 
 def _get_account() -> Account:
     return _account
+
+
+# Accounts opened as a delegate on someone else's mailbox, keyed by lowercase
+# address. They reuse our own credentials/config: Exchange decides what we may
+# see from the folder permissions the owner granted when they shared.
+_shared_accounts: dict = {}
+_shared_accounts_lock = threading.Lock()
+
+
+def _is_own_mailbox(mailbox: Optional[str]) -> bool:
+    return not mailbox or mailbox.strip().lower() == (EWS_EMAIL or "").lower()
+
+
+def _shared_account(mailbox: str) -> Account:
+    key = mailbox.strip().lower()
+    with _shared_accounts_lock:
+        acct = _shared_accounts.get(key)
+        if acct is None:
+            acct = Account(
+                primary_smtp_address=mailbox.strip(),
+                config=_config,
+                autodiscover=False,
+                access_type=DELEGATE,
+            )
+            _shared_accounts[key] = acct
+        return acct
+
+
+def _calendar_for(mailbox: Optional[str]):
+    """Return our own calendar folder, or the calendar of a mailbox shared with us."""
+    if _is_own_mailbox(mailbox):
+        return _account.calendar
+    return _shared_account(mailbox).calendar
 
 
 def _ews_dt(iso_str: str, tz_name: str = EWS_TIMEZONE) -> EWSDateTime:
@@ -268,15 +308,53 @@ def _resolve_folder(account, folder_name: str):
 # Input Models
 # ---------------------------------------------------------------------------
 
+_MAILBOX_DESC = (
+    "Optional email address of a colleague whose calendar is shared with you. "
+    "Omit to use your own calendar. Needs at least 'can view titles and locations' "
+    "permission; for free/busy-only shares use exchange_get_free_busy instead."
+)
+
+
 class ListEventsInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
     start: str = Field(..., description="Start datetime ISO 8601, e.g. '2026-04-27T00:00:00'")
     end: str   = Field(..., description="End datetime ISO 8601, e.g. '2026-04-28T00:00:00'")
+    mailbox: Optional[str] = Field(None, description=_MAILBOX_DESC)
 
 
 class GetEventInput(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
     event_id: str = Field(..., description="Exchange item ID of the calendar event")
+    mailbox: Optional[str] = Field(None, description=_MAILBOX_DESC)
+
+
+class ListSharedCalendarsInput(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    mailboxes: Optional[List[str]] = Field(
+        default_factory=list,
+        description="Extra colleague email addresses to check (e.g. joint work partners). "
+                    "Each is probed for how much of their calendar you can see.",
+    )
+    discover: bool = Field(
+        True,
+        description="Also read Outlook's list of calendars other people have shared with you.",
+    )
+
+
+class FreeBusyInput(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+    attendees: List[str] = Field(..., min_length=1, description="Email addresses to check (colleagues, partners)")
+    start: str = Field(..., description="Window start, ISO 8601 (office time zone if no offset)")
+    end: str = Field(..., description="Window end, ISO 8601 (office time zone if no offset)")
+    include_self: bool = Field(True, description="Include your own calendar in the lookup")
+    duration_minutes: Optional[int] = Field(
+        None, ge=5, le=480,
+        description="If set, also return windows where everyone is free for at least this long",
+    )
+    workday_start: str = Field("09:00", description="Earliest local time for a common free window (HH:MM)")
+    workday_end: str = Field("17:00", description="Latest local time for a common free window (HH:MM)")
+    weekdays_only: bool = Field(True, description="Skip Saturdays and Sundays when finding common free windows")
+    tentative_is_busy: bool = Field(True, description="Treat Tentative as busy when finding common free windows")
 
 
 class CreateEventInput(BaseModel):
@@ -493,23 +571,24 @@ class FindContactsInput(BaseModel):
 async def exchange_list_calendar_events(params: ListEventsInput) -> str:
     """List calendar events within a date/time range.
 
-    Returns all events between start and end datetimes from the Exchange calendar.
+    Returns all events between start and end datetimes from your Exchange
+    calendar, or from a colleague's calendar shared with you (params.mailbox).
 
     Args:
-        params.start: ISO 8601 start datetime (e.g. '2026-04-27T00:00:00')
-        params.end:   ISO 8601 end datetime   (e.g. '2026-04-28T00:00:00')
+        params.start:   ISO 8601 start datetime (e.g. '2026-04-27T00:00:00')
+        params.end:     ISO 8601 end datetime   (e.g. '2026-04-28T00:00:00')
+        params.mailbox: optional colleague address whose shared calendar to read
 
     Returns:
         JSON array of events with id, subject, start, end, location, attendees, body.
     """
     try:
-        account = _get_account()
         start_dt = _ews_dt(params.start)
         end_dt   = _ews_dt(params.end)
 
         def _fetch():
             return list(
-                account.calendar.view(start=start_dt, end=end_dt)
+                _calendar_for(params.mailbox).view(start=start_dt, end=end_dt)
                 .only("id", "subject", "start", "end", "location",
                       "organizer", "required_attendees", "text_body", "is_all_day")
                 .order_by("start")
@@ -530,15 +609,14 @@ async def exchange_get_calendar_event(params: GetEventInput) -> str:
 
     Args:
         params.event_id: Exchange item ID (from exchange_list_calendar_events)
+        params.mailbox:  optional colleague address, if the event is on their shared calendar
 
     Returns:
         JSON object with full event details.
     """
     try:
-        account = _get_account()
-
         def _fetch():
-            return account.calendar.get(id=params.event_id)
+            return _calendar_for(params.mailbox).get(id=params.event_id)
 
         item = await _run_sync(_fetch)
         return json.dumps(_fmt_event(item), indent=2, default=str)
@@ -648,6 +726,323 @@ async def exchange_delete_calendar_event(params: DeleteEventInput) -> str:
 
         await _run_sync(_delete)
         return json.dumps({"event_id": params.event_id, "status": "deleted"})
+    except Exception as e:
+        return f"Error: {e}"
+
+
+# ---------------------------------------------------------------------------
+# Shared calendars & free/busy
+# ---------------------------------------------------------------------------
+
+# Outlook keeps the "Shared Calendars" list in the navigation pane as hidden
+# (associated) items in the mailbox's Common Views folder, item class
+# IPM.Microsoft.WunderBar.Link [MS-OXOCFG]. Each carries the owner's address
+# book entry id, from which we can recover their mailbox address.
+try:
+    from exchangelib.extended_properties import ExtendedProperty as _ExtProp
+
+    class _WlinkGroupName(_ExtProp):
+        property_tag = 0x6851      # PidTagWlinkGroupName
+        property_type = "String"
+
+    class _WlinkSection(_ExtProp):
+        property_tag = 0x6852      # PidTagWlinkSection
+        property_type = "Integer"
+
+    class _WlinkAddressBookEID(_ExtProp):
+        property_tag = 0x6854      # PidTagWlinkAddressBookEID
+        property_type = "Binary"
+
+    for _name, _cls in (("wlink_group_name", _WlinkGroupName),
+                        ("wlink_section", _WlinkSection),
+                        ("wlink_ab_eid", _WlinkAddressBookEID)):
+        try:
+            Message.register(_name, _cls)
+        except Exception:
+            pass  # already registered
+    _WLINK_OK = True
+except Exception:
+    _WLINK_OK = False
+
+# PidTagWlinkSection values; 3 is the Calendar section of the navigation pane.
+_WLINK_SECTIONS = {1: "mail", 3: "calendar", 4: "contacts", 5: "tasks", 6: "notes", 7: "journal"}
+
+_BUSY_TYPES = {"Busy", "OOF", "Tentative"}
+
+
+def _legacy_dn_from_ab_eid(eid) -> Optional[str]:
+    """Pull the X500 legacy DN ('/o=.../cn=...') out of an address book entry id."""
+    if not eid:
+        return None
+    raw = bytes(eid)
+    lower = raw.lower()
+    idx = lower.find(b"/o=")
+    if idx < 0:
+        return None
+    end = raw.find(b"\x00", idx)
+    dn = raw[idx:end if end > 0 else None]
+    try:
+        return dn.decode("ascii")
+    except UnicodeDecodeError:
+        return dn.decode("latin-1")
+
+
+def _discover_shared_calendar_links(account) -> list:
+    """Best-effort read of Outlook's Shared Calendars list. Returns [{name, group, legacy_dn, email}]."""
+    if not _WLINK_OK:
+        return []
+    common_views = None
+    for child in account.root.children:
+        if (child.name or "").lower() == "common views":
+            common_views = child
+            break
+    if common_views is None:
+        return []
+    links = []
+    qs = (common_views.all()
+          .depth("Associated")
+          .filter(item_class="IPM.Microsoft.WunderBar.Link")
+          .only("subject", "wlink_group_name", "wlink_section", "wlink_ab_eid"))
+    for item in qs:
+        if isinstance(item, Exception):
+            continue
+        section = getattr(item, "wlink_section", None)
+        dn = _legacy_dn_from_ab_eid(getattr(item, "wlink_ab_eid", None))
+        # Only links that point at another person (have an owner entry id),
+        # in the Calendar section when Outlook recorded one.
+        if not dn or (section is not None and section != 3):
+            continue
+        links.append({
+            "name": item.subject or "",
+            "group": getattr(item, "wlink_group_name", None) or "",
+            "legacy_dn": dn,
+            "email": None,
+        })
+    for link in links:
+        # Resolve each owner on its own so one bad entry can't shift the others.
+        try:
+            for r in account.protocol.resolve_names([link["legacy_dn"]]):
+                mb = r[0] if isinstance(r, tuple) else r
+                if not isinstance(mb, Exception) and getattr(mb, "email_address", None):
+                    link["email"] = mb.email_address
+                    break
+        except Exception:
+            pass
+    return links
+
+
+def _probe_calendar_access(mailbox: str) -> dict:
+    """Try to read one day of a colleague's calendar and report what we can see."""
+    try:
+        cal = _shared_account(mailbox).calendar
+        tz = ZoneInfo(EWS_TIMEZONE)
+        now = datetime.now(tz)
+        items = list(
+            cal.view(start=EWSDateTime.from_datetime(now),
+                     end=EWSDateTime.from_datetime(now + timedelta(days=7)))
+            .only("subject", "start")[:1]
+        )
+        detail = "titles" if any(getattr(i, "subject", None) for i in items) else "events_visible"
+        return {"access": "calendar", "detail": detail, "error": None}
+    except Exception as e:
+        return {"access": "free_busy_only", "detail": None,
+                "error": f"{type(e).__name__}: {e}"}
+
+
+def _parse_hhmm(value: str) -> dtime:
+    h, m = value.strip().split(":")
+    return dtime(int(h), int(m))
+
+
+def _merge_intervals(intervals: list) -> list:
+    out = []
+    for s, e in sorted(intervals):
+        if out and s <= out[-1][1]:
+            out[-1] = (out[-1][0], max(out[-1][1], e))
+        else:
+            out.append((s, e))
+    return out
+
+
+def _common_free_windows(busy: list, start: datetime, end: datetime, duration: timedelta,
+                         workday_start: dtime, workday_end: dtime, weekdays_only: bool,
+                         tz: ZoneInfo) -> list:
+    """Return [(start, end)] windows of at least `duration` inside working hours
+    between start and end that overlap none of the busy intervals."""
+    busy = _merge_intervals(busy)
+    windows = []
+    day = start.astimezone(tz).date()
+    last_day = end.astimezone(tz).date()
+    while day <= last_day:
+        if not (weekdays_only and day.weekday() >= 5):
+            ws = max(datetime.combine(day, workday_start, tz), start)
+            we = min(datetime.combine(day, workday_end, tz), end)
+            cursor = ws
+            for bs, be in busy:
+                if be <= cursor or bs >= we:
+                    continue
+                if bs - cursor >= duration:
+                    windows.append((cursor, bs))
+                cursor = max(cursor, be)
+                if cursor >= we:
+                    break
+            if we - cursor >= duration:
+                windows.append((cursor, we))
+        day += timedelta(days=1)
+    return windows
+
+
+def _aware(dt, tz: ZoneInfo) -> datetime:
+    """Free/busy times come back in the requested zone, sometimes without tzinfo."""
+    if getattr(dt, "tzinfo", None) is None:
+        return datetime(dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second, tzinfo=tz)
+    return datetime.fromisoformat(dt.isoformat()).astimezone(tz)
+
+
+@mcp.tool(
+    name="exchange_list_shared_calendars",
+    annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True}
+)
+async def exchange_list_shared_calendars(params: ListSharedCalendarsInput) -> str:
+    """List colleagues' calendars you can see, and how much of each.
+
+    Combines (a) Outlook's 'Shared Calendars' list, read from the mailbox,
+    (b) the SHARED_CALENDAR_MAILBOXES setting, and (c) any addresses passed in
+    params.mailboxes (e.g. joint work partners). Each mailbox is probed:
+      - access 'calendar': exchange_list_calendar_events works with mailbox=<address>
+      - access 'free_busy_only': use exchange_get_free_busy for that person
+    Free/busy works for anyone in the organization, shared or not.
+
+    Returns:
+        JSON with 'calendars' (one entry per mailbox) and 'discovery_error' if
+        Outlook's list could not be read.
+    """
+    def _run():
+        account = _get_account()
+        entries = {}
+        discovery_error = None
+        if params.discover:
+            try:
+                for link in _discover_shared_calendar_links(account):
+                    key = (link["email"] or link["legacy_dn"]).lower()
+                    entries.setdefault(key, {
+                        "mailbox": link["email"],
+                        "name": link["name"],
+                        "group": link["group"],
+                        "source": "outlook_shared_list",
+                    })
+            except Exception as e:
+                discovery_error = f"{type(e).__name__}: {e}"
+        for addr in list(SHARED_CALENDAR_MAILBOXES) + list(params.mailboxes or []):
+            key = addr.strip().lower()
+            if key and key not in entries:
+                entries[key] = {"mailbox": addr.strip(), "name": "", "group": "",
+                                "source": "requested"}
+        for entry in entries.values():
+            if entry["mailbox"]:
+                entry.update(_probe_calendar_access(entry["mailbox"]))
+            else:
+                entry.update({"access": "unknown", "detail": None,
+                              "error": "Could not resolve the owner's email address"})
+        return {"calendars": list(entries.values()), "discovery_error": discovery_error}
+
+    try:
+        result = await _run_sync(_run)
+        return json.dumps(result, indent=2, default=str)
+    except Exception as e:
+        return f"Error: {e}"
+
+
+@mcp.tool(
+    name="exchange_get_free_busy",
+    annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True}
+)
+async def exchange_get_free_busy(params: FreeBusyInput) -> str:
+    """Look up free/busy for several people at once and find common open times.
+
+    Uses Exchange's availability service (the Scheduling Assistant), which works
+    for anyone in the organization even if they have not shared their calendar;
+    subjects/locations appear only where the owner's sharing allows it.
+
+    Args:
+        params.attendees:        colleague addresses to check
+        params.start / end:      window to check (ISO 8601; ET if no offset)
+        params.include_self:     include your own calendar (default true)
+        params.duration_minutes: if set, return 'common_free' windows at least this long
+        params.workday_start/end, weekdays_only, tentative_is_busy: tune common_free
+
+    Returns:
+        JSON with per-person busy blocks (times in the office time zone, with
+        offset), working hours when published, any per-person errors, and
+        'common_free' windows when duration_minutes is given.
+    """
+    try:
+        account = _get_account()
+        tz = ZoneInfo(EWS_TIMEZONE)
+        start_dt = _ews_dt(params.start)
+        end_dt = _ews_dt(params.end)
+        people = []
+        if params.include_self and EWS_EMAIL:
+            people.append(EWS_EMAIL)
+        for a in params.attendees:
+            if a.strip() and a.strip().lower() not in {p.lower() for p in people}:
+                people.append(a.strip())
+
+        def _fetch():
+            return list(account.protocol.get_free_busy_info(
+                accounts=[(p, "Required", False) for p in people],
+                start=start_dt, end=end_dt,
+                merged_free_busy_interval=15,
+                requested_view="Detailed",
+            ))
+
+        views = await _run_sync(_fetch)
+        result = {"time_zone": EWS_TIMEZONE, "people": []}
+        all_busy = []
+        for person, view in zip(people, views):
+            entry = {"mailbox": person, "busy": [], "working_hours": None, "error": None}
+            if isinstance(view, Exception):
+                entry["error"] = f"{type(view).__name__}: {view}"
+                result["people"].append(entry)
+                continue
+            for ev in (view.calendar_events or []):
+                s = _aware(ev.start, tz)
+                e = _aware(ev.end, tz)
+                block = {"start": s.isoformat(), "end": e.isoformat(), "status": ev.busy_type}
+                d = getattr(ev, "details", None)
+                if d is not None:
+                    if getattr(d, "subject", None):
+                        block["subject"] = d.subject
+                    if getattr(d, "location", None):
+                        block["location"] = d.location
+                    if getattr(d, "is_private", None):
+                        block["private"] = True
+                entry["busy"].append(block)
+                if ev.busy_type in _BUSY_TYPES and not (
+                        ev.busy_type == "Tentative" and not params.tentative_is_busy):
+                    all_busy.append((s, e))
+            wh = getattr(view, "working_hours", None) or []
+            if wh:
+                entry["working_hours"] = [
+                    {"days": list(w.weekdays or []), "start": str(w.start), "end": str(w.end)}
+                    for w in wh
+                ]
+            result["people"].append(entry)
+
+        if params.duration_minutes:
+            win_start = _aware(start_dt, tz)
+            win_end = _aware(end_dt, tz)
+            windows = _common_free_windows(
+                all_busy, win_start, win_end, timedelta(minutes=params.duration_minutes),
+                _parse_hhmm(params.workday_start), _parse_hhmm(params.workday_end),
+                params.weekdays_only, tz,
+            )
+            result["common_free"] = [{"start": s.isoformat(), "end": e.isoformat()} for s, e in windows]
+            failed = [p["mailbox"] for p in result["people"] if p["error"]]
+            if failed:
+                result["warning"] = ("common_free ignores people whose lookup failed: "
+                                     + ", ".join(failed))
+        return json.dumps(result, indent=2, default=str)
     except Exception as e:
         return f"Error: {e}"
 
